@@ -1,0 +1,9 @@
+# Office runtime target audit — 2026-12-12
+Read-only cloud database metadata and aggregate queries; no financial changes, credentials or individual message content.
+Cloud ErpaltH iSTasyon: VPS events last 2026-11-26 10:45:34 (1948 rows); VPS heartbeat last 11:33:20 (10 rows); WA persisted created_at last 11:33:57 (2844 rows); generic heartbeat last 11:41:57 (112 rows); Farmazon log last 15:28:47 (241 rows); Hattat document last seen 2026-12-04 09:47:41 (12 rows). All timestamps TRT. Do not treat log timestamps as complete data.
+Source review:
+- https://github.com/ercanalayli/aperion-vps/blob/main/db.sh provisions local PostgreSQL + PostgREST; this is a plausible alternate data destination. Actual runtime target and health not yet verified.
+- https://github.com/ercanalayli/aperion-vps/blob/main/kur.sh invokes db.sh; production main auto-pull.
+- https://github.com/ercanalayli/aperion-vps/blob/main/nabiz.sh reads /etc/aperion/env and posts heartbeat to configured SUPABASE_URL; curl lacks explicit HTTP failure handling/readback.
+- https://github.com/ercanalayli/aperion-vps/blob/main/wa-bot.sh also uses configured SUPABASE_URL.
+Next P0: via existing authorized VPS SSH, inspect UTC/TRT clock, systemctl status for aperion-nabiz.timer and service, docker state for aperion-db and PostgREST, and compare configured destination hostname only (no secrets, no dumps). Run aggregate read-only checks of local target and compare with cloud. Record counts and max timestamps, check heartbeat transport response and independent DB readback. Do not restart services, change URLs, sync/migrate data, or merge prototypes until target is established. Local VPS access not available through this chat's tools; no runtime check performed. No additional subscription.
