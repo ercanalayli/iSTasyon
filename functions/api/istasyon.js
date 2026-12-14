@@ -74,19 +74,58 @@ async function validSession(request, secret) {
   }
 }
 
-async function pg(env, table, params = {}) {
+async function pg(env, table, params = {}, withCount = false) {
   const base = String(env.SUPABASE_URL || "").replace(/\/+$/, "");
   const key = String(env.SUPABASE_SERVICE_ROLE_KEY || "");
   if (!base || !key) throw new Error("supabase_secret_missing");
   const url = new URL(base + "/rest/v1/" + table);
   for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
   const res = await fetch(url, {
-    headers: { apikey: key, authorization: "Bearer " + key, accept: "application/json" },
+    headers: { apikey: key, authorization: "Bearer " + key, accept: "application/json", ...(withCount ? { prefer: "count=exact" } : {}) },
     cf: { cacheTtl: 0, cacheEverything: false },
   });
   const text = await res.text();
   if (!res.ok) throw new Error("supabase_" + res.status + ":" + text.slice(0, 220));
-  return text ? JSON.parse(text) : [];
+  const rows = text ? JSON.parse(text) : [];
+  if (!Array.isArray(rows)) throw new Error("invalid_table_response");
+  return withCount ? { rows, range: res.headers.get("content-range") } : rows;
+}
+
+// Read-only pagination. Matching counts/order are not a transaction snapshot or proof of bank freshness.
+async function readBankPages(readPage) {
+  const rows = [], seen = new Set();
+  let expected = null, lastKey = null;
+  for (let page = 0; page < 100; page++) {
+    const result = await readPage(rows.length, 200);
+    if (!result || !Array.isArray(result.rows)) throw new Error("bank_invalid_page");
+    const batch = result.rows;
+    const m = /^(?:(\d+)-(\d+)|\*)\/(\d+)$/.exec(result.range || "");
+    if (!m) throw new Error("bank_count_unverified");
+    const count = Number(m[3]);
+    if (!Number.isSafeInteger(count) || count > 10000) throw new Error("bank_count_limit");
+    if (expected !== null && expected !== count) throw new Error("bank_count_changed");
+    expected = count;
+    if (!batch.length) {
+      if (rows.length !== expected || m[1] !== undefined) throw new Error("bank_page_missing");
+      break;
+    }
+    if (batch.length > 200 || Number(m[1]) !== rows.length || Number(m[2]) !== rows.length + batch.length - 1 || rows.length + batch.length > expected) throw new Error("bank_range_mismatch");
+    for (const row of batch) {
+      const key = row?.banka_satir;
+      if (!Number.isSafeInteger(key) || seen.has(key) || (lastKey !== null && key <= lastKey)) throw new Error("bank_key_conflict");
+      seen.add(key); lastKey = key; rows.push(row);
+    }
+    if (rows.length === expected) break;
+  }
+  if (expected === null || rows.length !== expected) throw new Error("bank_partial");
+  let latestSync = null, syncUnknown = false;
+  for (const row of rows) {
+    const t = typeof row.synced_at === "string" ? Date.parse(row.synced_at) : NaN;
+    if (!Number.isFinite(t)) syncUnknown = true;
+    else if (latestSync === null || t > latestSync) latestSync = t;
+  }
+  rows.sort((a,b) => String(b.tarih || "").localeCompare(String(a.tarih || "")) || b.banka_satir-a.banka_satir);
+  return { rows, expected, latestSync: syncUnknown || latestSync === null ? null : new Date(latestSync).toISOString(), countStatus:"MATCHED_NON_ATOMIC" };
 }
 
 export async function onRequestGet({ request, env }) {
@@ -130,14 +169,13 @@ export async function onRequestGet({ request, env }) {
       return json({ ok: true, master: masterRows[0] || null, summary: summaryRows[0] || null, movements });
     }
 
-    const bankSelect = "banka_satir,tarih,tutar,aciklama,banka_cari,banka_durum,dekont_no,sinif,ledger_eslesme,onerilen_cari,kontrol_sonucu,notlar";
-    const [summaryRows, mukellefler, cari, bankSummaryRows, bank, moka, promises, tasks, fees] = await Promise.all([
+    const bankSelect = "banka_satir,tarih,tutar,aciklama,banka_cari,banka_durum,dekont_no,sinif,ledger_eslesme,onerilen_cari,kontrol_sonucu,notlar,synced_at";
+    const [summaryRows, mukellefler, cari, bankSummaryRows, bankResult, promises, tasks, fees] = await Promise.all([
       pg(env, "istasyon_kokpit_ozet_v1", { select: "*", limit: 1 }),
       pg(env, "istasyon_mukellefler", { select: "unvan,tckn_vkn,tipi,vergi_dairesi,durum,notlar", order: "unvan.asc", limit: 250 }),
       pg(env, "istasyon_cari_ozet", { select: "*", order: "bakiye.desc", limit: 250 }),
       pg(env, "aperion_bank_summary_v1", { select: "*", limit: 1 }),
-      pg(env, "aperion_bank_reconciliation", { select: bankSelect, order: "tarih.desc", limit: 240 }),
-      pg(env, "aperion_bank_reconciliation", { select: bankSelect, sinif: "eq.MOKA", order: "tarih.desc", limit: 240 }),
+      readBankPages((offset, limit) => pg(env, "aperion_bank_reconciliation", { select: bankSelect, order: "banka_satir.asc", offset, limit }, true)),
       pg(env, "istasyon_odeme_sozleri", { select: "*", order: "source_row.desc", limit: 100 }),
       pg(env, "istasyon_gorevler", { select: "*", order: "source_row.desc", limit: 200 }),
       pg(env, "istasyon_muhasebe_ucretleri", { select: "*", order: "source_row.desc", limit: 300 }),
@@ -149,7 +187,8 @@ export async function onRequestGet({ request, env }) {
       summary: summaryRows[0] || null,
       mukellefler, cari,
       bank_summary: bankSummaryRows[0] || null,
-      bank, moka, promises, tasks, fees,
+      bank: bankResult.rows, moka: bankResult.rows.filter(row => row.sinif === "MOKA"), promises, tasks, fees,
+      bank_read: { expected: bankResult.expected, returned: bankResult.rows.length, latest_sync: bankResult.latestSync, count_status: bankResult.countStatus, source_freshness: "UNVERIFIED" },
     });
   } catch (error) {
     return json({ ok: false, error: "read_failed", detail: String(error?.message || error) }, 500);
