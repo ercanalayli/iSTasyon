@@ -9,6 +9,16 @@ function authorized(request,env){
   const supplied=String(request.headers.get('authorization')||'').replace(/^Bearer\s+/i,'');
   return configured.length>=32&&supplied===configured;
 }
+async function sha256(value){
+  const d=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));
+  return [...new Uint8Array(d)].map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+async function hmacSha256(secret,value){
+  const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const bytes=new Uint8Array(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(value)));
+  let binary='';for(const b of bytes)binary+=String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/g,'');
+}
 const LIVE_URL='https://script.google.com/macros/s/AKfycbzm567JGBoRpHX-Sjxr0NKfpzckCEcNcSIiyqUHoND7M734kSk4_TdYFq9RBEzlottUPA/exec';
 export async function onRequestPost({request,env}){
   if(!authorized(request,env))return json({ok:false,error:'unauthorized'},401);
@@ -30,10 +40,16 @@ export async function onRequestPost({request,env}){
       }catch{}
     }
     if(!records.length)return json({ok:true,replayed:0,appended:0,duplicates:0});
+    // A1-IMZA-261215: Apps Script imzasiz istegi 'unauthorized' ile reddediyor (kosu 49327118033).
+    // Canli senkron (bizimhesap-sales-sync.js) ile ayni imza: digest + HMAC; gizli anahtar govdeye konmaz.
+    const timestamp=Date.now();
+    const digest=await sha256(JSON.stringify(records));
+    const token=await hmacSha256(String(env.APERION_SHEET_INGEST_KEY||env.APERION_BRIDGE_SECRET),timestamp+'\n'+digest);
     const response=await fetch(LIVE_URL,{
       method:'POST',
       headers:{'content-type':'application/json'},
-      body:JSON.stringify({action:'bizimhesap_sales',records}),
+      body:JSON.stringify({action:'bizimhesap_sales',timestamp,digest,token,
+        verify_url:'https://aperion-istasyon.pages.dev/api/sheet-ingest-verify',records}),
       signal:AbortSignal.timeout(45000)
     });
     const text=await response.text();
