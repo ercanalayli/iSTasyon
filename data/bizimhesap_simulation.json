@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-18T18:48:46.192Z",
+  "created_at": "2026-12-18T19:32:31.367Z",
   "source": "bizimhesap_queue_worker dry-run",
-  "source_created_at": "2026-12-18T18:48:45.925Z",
+  "source_created_at": "2026-12-18T19:32:31.090Z",
   "company_id": "alayli",
   "policy": "Bu rapor BizimHesap worker planinin on izlemesidir; canli kayit yapmaz.",
   "summary": {
